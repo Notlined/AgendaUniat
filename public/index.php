@@ -88,7 +88,7 @@ require_once __DIR__ . '/../src/bootstrap.php';
     </section>
   </div>
 
-  <script>window.CSRF = <?= json_encode(csrf_token()) ?>;</script>
+  <script nonce="<?= htmlspecialchars($cspNonce, ENT_QUOTES, 'UTF-8') ?>">window.CSRF = <?= json_encode(csrf_token(), JSON_HEX_TAG | JSON_HEX_AMP) ?>;</script>
   <script src="assets/js/app.js"></script>
 </body>
 </html>

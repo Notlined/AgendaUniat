@@ -9,12 +9,16 @@ try {
 
     if ($action === 'register' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
-        $body = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+        $body = json_body();
         $name = clean((string) ($body['name'] ?? ''));
         $email = strtolower(clean((string) ($body['email'] ?? '')));
         $password = (string) ($body['password'] ?? '');
-        if (strlen($name) < 2 || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 6) {
-            json_response(['error' => 'Informe nome, e-mail válido e senha com 6+ caracteres'], 422);
+        $strongPassword = strlen($password) >= 10
+            && preg_match('/[a-z]/', $password)
+            && preg_match('/[A-Z]/', $password)
+            && preg_match('/[0-9]/', $password);
+        if (strlen($name) < 2 || strlen($name) > 120 || !filter_var($email, FILTER_VALIDATE_EMAIL) || !$strongPassword) {
+            json_response(['error' => 'Informe nome válido e senha com 10 caracteres, incluindo letras maiúsculas, minúsculas e número'], 422);
         }
         $stmt = $pdo->prepare('INSERT INTO users (name,email,password_hash) VALUES (?,?,?)');
         try {
@@ -28,21 +32,27 @@ try {
 
     if ($action === 'login' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
-        $body = json_decode(file_get_contents('php://input'), true) ?: $_POST;
+        if (!login_allowed()) {
+            json_response(['error' => 'Muitas tentativas. Aguarde 15 minutos'], 429);
+        }
+        $body = json_body();
         $email = strtolower(clean((string) ($body['email'] ?? '')));
         $password = (string) ($body['password'] ?? '');
         $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ?');
         $stmt->execute([$email]);
         $user = $stmt->fetch();
         if (!$user || !password_verify($password, $user['password_hash'])) {
+            login_failed();
             json_response(['error' => 'E-mail ou senha incorretos'], 401);
         }
+        login_succeeded();
         session_regenerate_id(true);
         $_SESSION['user_id'] = (int) $user['id'];
         json_response(['user' => current_user()]);
     }
 
     if ($action === 'logout') {
+        require_method('POST');
         require_csrf();
         $_SESSION = [];
         if (ini_get('session.use_cookies')) {
@@ -84,13 +94,21 @@ try {
 
     if ($action === 'event-save' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
-        $body = json_decode(file_get_contents('php://input'), true) ?: [];
+        $body = json_body();
         $id = (int) ($body['id'] ?? 0);
         $title = clean((string) ($body['title'] ?? ''));
         $start = clean((string) ($body['start_at'] ?? ''));
         $end = clean((string) ($body['end_at'] ?? ''));
-        if ($title === '' || !strtotime($start) || !strtotime($end) || strtotime($end) <= strtotime($start)) {
+        $description = clean((string) ($body['description'] ?? ''));
+        $location = clean((string) ($body['location'] ?? ''));
+        $color = clean((string) ($body['color'] ?? '#4f46e5'));
+        if ($title === '' || strlen($title) > 180 || strlen($description) > 5000 || strlen($location) > 255 || !preg_match('/^#[0-9a-fA-F]{6}$/', $color) || !valid_datetime($start) || !valid_datetime($end)) {
             json_response(['error' => 'Dados do evento inválidos'], 422);
+        }
+        $startTimestamp = strtotime(str_replace('T', ' ', $start));
+        $endTimestamp = strtotime(str_replace('T', ' ', $end));
+        if ($endTimestamp <= $startTimestamp) {
+            json_response(['error' => 'O fim deve ser posterior ao início'], 422);
         }
         if ($id && !can_edit_event($pdo, $id, (int) $user['id'])) {
             json_response(['error' => 'Você não pode editar este evento'], 403);
@@ -115,7 +133,7 @@ try {
 
     if ($action === 'event-delete' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
-        $body = json_decode(file_get_contents('php://input'), true) ?: [];
+        $body = json_body();
         $id = (int) ($body['id'] ?? 0);
         $role = event_role($pdo, $id, (int) $user['id']);
         if ($role !== 'owner') {
@@ -127,7 +145,7 @@ try {
 
     if ($action === 'participants' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
-        $body = json_decode(file_get_contents('php://input'), true) ?: [];
+        $body = json_body();
         $eventId = (int) ($body['event_id'] ?? 0);
         if (!can_edit_event($pdo, $eventId, (int) $user['id'])) {
             json_response(['error' => 'Você não pode gerenciar participantes'], 403);
@@ -155,7 +173,8 @@ try {
         $pdo->prepare('INSERT INTO notifications (event_id,email,type,message) VALUES (?,?,?,?)')
             ->execute([$eventId, $email, 'invitation', 'Convite para participar de um evento']);
 
-        $base = ((isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off') ? 'https://' : 'http://') . ($_SERVER['HTTP_HOST'] ?? 'localhost') . '/Uniateneu/public/index.php?invite=' . $token;
+        $baseUrl = rtrim(getenv('APP_URL') ?: 'http://127.0.0.1:8000', '/');
+        $base = $baseUrl . '/index.php?invite=' . $token;
         sendAppMail($email, 'Convite para evento', "Você recebeu um convite para participar de um evento.\n\nAbra: {$base}");
         json_response(['ok' => true]);
     }
@@ -168,7 +187,7 @@ try {
 
     if ($action === 'notification-read' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
-        $body = json_decode(file_get_contents('php://input'), true) ?: [];
+        $body = json_body();
         $id = (int) ($body['id'] ?? 0);
         $pdo->prepare('UPDATE notifications n JOIN users u ON u.id=? SET n.is_read=1 WHERE n.id=? AND (n.user_id=? OR n.email=u.email)')
             ->execute([(int) $user['id'], $id, (int) $user['id']]);
@@ -178,7 +197,7 @@ try {
     if ($action === 'invite-accept' && $_SERVER['REQUEST_METHOD'] === 'POST') {
         require_csrf();
         $loggedUser = require_login();
-        $body = json_decode(file_get_contents('php://input'), true) ?: [];
+        $body = json_body();
         $token = clean((string) ($body['token'] ?? ''));
         if (!preg_match('/^[a-f0-9]{64}$/', $token)) {
             json_response(['error' => 'Convite inválido'], 422);
@@ -200,6 +219,7 @@ try {
     }
 
     json_response(['error' => 'Ação desconhecida'], 404);
-} catch (PDOException $e) {
-    json_response(['error' => 'Erro no banco de dados', 'detail' => $e->getMessage()], 500);
+} catch (Throwable $e) {
+    error_log('Agenda server error: ' . $e->getMessage());
+    json_response(['error' => 'Erro interno do servidor'], 500);
 }

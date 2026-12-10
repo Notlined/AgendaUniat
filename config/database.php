@@ -11,8 +11,11 @@ function getPDO(): PDO
     $host = getenv('DB_HOST') ?: '127.0.0.1';
     $port = getenv('DB_PORT') ?: '3306';
     $database = getenv('DB_NAME') ?: 'agenda_db';
-    $username = getenv('DB_USER') ?: 'agenda_app';
-    $password = getenv('DB_PASSWORD') ?: '';
+    $username = getenv('DB_USER');
+    $password = getenv('DB_PASSWORD');
+    if (!$database || !$username || $password === false) {
+        throw new RuntimeException('Configuração do banco incompleta');
+    }
 
     $pdo = new PDO(
         "mysql:host={$host};port={$port};dbname={$database};charset=utf8mb4",
